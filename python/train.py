@@ -1,527 +1,396 @@
-# Import library yang diperlukan
-import os  # Untuk operasi sistem dan manipulasi path
-import sys  # Untuk mengakses argumen command line dan fungsi sistem
-import json  # Untuk encoding dan decoding data JSON
-import traceback  # Untuk mencetak traceback error yang detail
-import numpy as np  # Untuk operasi array dan matematika
-import cv2  # OpenCV untuk processing gambar
-import shutil  # Untuk operasi file dan direktori
-import glob  # Untuk pencarian file dengan pattern tertentu
-from sklearn.metrics import (  # Import metrik evaluasi dari scikit-learn
-    confusion_matrix,
-    accuracy_score,
-    precision_score,
-    recall_score,
-    f1_score,
-    roc_curve,
-    auc
+"""
+Training model Xception untuk klasifikasi gambar real vs fake (AI generated).
+
+Dipanggil oleh Laravel (TrainModelJob):
+    python train.py <split_ratio>
+
+Aturan output:
+    - stdout  : HANYA satu baris JSON hasil akhir (dibaca oleh Laravel)
+    - stderr  : semua log/progress
+
+Hyperparameter bisa diatur lewat environment variable (lihat config/services.php):
+    TRAIN_BATCH_SIZE, TRAIN_HEAD_EPOCHS, TRAIN_FINE_TUNE_EPOCHS,
+    TRAIN_FINE_TUNE_LAYERS, TRAIN_VAL_FRACTION, TRAIN_SAVE_PREPROCESSED
+"""
+import os
+
+# Kurangi log TensorFlow (harus diset sebelum import tensorflow)
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
+import sys
+import traceback
+
+import cv2
+import numpy as np
+
+from common import (
+    IMG_SIZE,
+    MODEL_DIR,
+    PROJECT_DIR,
+    db_config,
+    emit_result,
+    env_float,
+    env_int,
+    load_and_preprocess,
+    log,
+    model_path,
+    read_image_rgb,
+    resize_rgb,
 )
 
-# Redirect stderr ke stdout untuk memudahkan debugging
-sys.stderr = sys.stdout
-
-# Tambahkan direktori saat ini ke path Python
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
 try:
-    # Import library TensorFlow/Keras untuk deep learning
+    import mysql.connector
     import tensorflow as tf
-    from tensorflow.keras.applications import Xception  # Arsitektur model pre-trained
-    from tensorflow.keras.models import Model, save_model, load_model  # Fungsi model
-    from tensorflow.keras.layers import Dense, GlobalAveragePooling2D, Dropout  # Layer neural network
-    from tensorflow.keras.optimizers import Adam  # Optimizer untuk training
-    from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau  # Callbacks untuk training
-    import mysql.connector  # Connector untuk database MySQL
+    from sklearn.metrics import (
+        accuracy_score,
+        auc,
+        confusion_matrix,
+        f1_score,
+        precision_score,
+        recall_score,
+        roc_curve,
+    )
+    from sklearn.model_selection import train_test_split
+    from tensorflow import keras
+    from tensorflow.keras import layers
+    from tensorflow.keras.applications import Xception
+    from tensorflow.keras.callbacks import Callback, EarlyStopping, ReduceLROnPlateau
+    from tensorflow.keras.optimizers import Adam
 except ImportError as e:
-    # Jika ada error import, cetak error dan exit
-    print(json.dumps({"error": f"Import error: {e}"}))
+    emit_result({"error": f"Import error: {e}"})
     sys.exit(1)
 
-# Konstanta untuk ukuran gambar, batch size, dan epochs
-IMG_SIZE = (299, 299)  # Ukuran input yang diperlukan model Xception
-BATCH_SIZE = 8  # Jumlah sample per batch selama training
-EPOCHS = 5  # Jumlah epoch untuk training
+# ---------------------------------------------------------------------------
+# Konfigurasi
+# ---------------------------------------------------------------------------
+BATCH_SIZE = env_int("TRAIN_BATCH_SIZE", 16)
+HEAD_EPOCHS = env_int("TRAIN_HEAD_EPOCHS", 10)          # Tahap 1: hanya classifier head
+FINE_TUNE_EPOCHS = env_int("TRAIN_FINE_TUNE_EPOCHS", 10)  # Tahap 2: fine-tuning blok akhir Xception
+FINE_TUNE_LAYERS = env_int("TRAIN_FINE_TUNE_LAYERS", 30)  # Jumlah layer akhir Xception yang dibuka
+VAL_FRACTION = env_float("TRAIN_VAL_FRACTION", 0.15)      # Porsi data TRAIN untuk validasi
+SAVE_PREPROCESSED = os.environ.get("TRAIN_SAVE_PREPROCESSED", "0") == "1"
+SEED = 42
 
-# Konfigurasi koneksi database MySQL
-DB_CONFIG = {
-    "host": "localhost",  # Host database
-    "user": "root",  # Username database
-    "password": "",  # Password database (kosong dalam contoh ini)
-    "database": "testestes",  # Nama database
-}
-
-
-def setup_database():
-    """
-    Membuat koneksi ke database MySQL dengan konfigurasi yang telah ditentukan.
-    Returns:
-        conn: Objek koneksi database
-        cursor: Objek cursor untuk eksekusi query
-    """
-    try:
-        # Membuat koneksi ke database
-        conn = mysql.connector.connect(
-            host=DB_CONFIG["host"],
-            user=DB_CONFIG["user"],
-            password=DB_CONFIG["password"],
-            database=DB_CONFIG["database"],
-            autocommit=True,  # Auto-commit perubahan
-        )
-        cursor = conn.cursor()  # Membuat cursor untuk eksekusi query
-        print("Database connection established", file=sys.stderr)
-        return conn, cursor
-    except Exception as e:
-        # Jika gagal koneksi, cetak error
-        print(f"Database connection error: {e}", file=sys.stderr)
-        return None, None
+STORAGE_PATH = os.path.join(PROJECT_DIR, "storage", "app", "public")
+PREPROCESSED_DIR = os.path.join(PROJECT_DIR, "storage", "images")
 
 
-def save_preprocessed_image(img, split_ratio, img_type, filename):
-    """
-    Menyimpan gambar yang telah diproses ke direktori storage.
-    
-    Args:
-        img: Gambar yang telah diproses (numpy array)
-        split_ratio: Rasio split data (training/testing)
-        img_type: Tipe gambar ('real' atau 'fake')
-        filename: Nama file gambar
-    
-    Returns:
-        save_path: Path lengkap dimana gambar disimpan
-    """
-    try:
-        # Menentukan direktori base untuk penyimpanan
-        base_dir = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "../storage/images")
-        )
-        # Membuat path direktori berdasarkan split ratio dan tipe gambar
-        save_dir = os.path.join(base_dir, str(split_ratio), img_type)
-        os.makedirs(save_dir, exist_ok=True)  # Membuat direktori jika belum ada
-
-        # Menentukan path lengkap untuk menyimpan gambar
-        save_path = os.path.join(save_dir, filename)
-        # Konversi nilai pixel dari [0,1] ke [0,255] dan ubah ke uint8
-        img_to_save = (img * 255).astype(np.uint8)
-        # Simpan gambar menggunakan OpenCV
-        cv2.imwrite(save_path, img_to_save)
-
-        return save_path
-    except Exception as e:
-        # Jika gagal menyimpan, cetak error
-        print(f"Error saving preprocessed image: {e}", file=sys.stderr)
-        return None
-
-
-def resize_image(image_path, split_ratio, img_type, filename):
-    """
-    Memproses gambar: membaca, resize, normalisasi, dan menyimpan.
-    
-    Args:
-        image_path: Path lengkap ke gambar
-        split_ratio: Rasio split data
-        img_type: Tipe gambar ('real' atau 'fake')
-        filename: Nama file gambar
-    
-    Returns:
-        img: Gambar yang telah diproses (numpy array)
-    """
-    try:
-        # Membaca gambar menggunakan OpenCV
-        img = cv2.imread(image_path)
-        if img is None:
-            # Jika gagal membaca gambar
-            print(f"Failed to read image with cv2: {image_path}", file=sys.stderr)
-            return None
-
-        # Mendapatkan dimensi gambar asli
-        original_height, original_width = img.shape[:2]
-
-        # Cek jika gambar berukuran 32x32 (kemungkinan AI generated)
-        if original_height == 32 and original_width == 32:
-            print(
-                f"Upsampling image from 32x32 to 299x299: {image_path}", file=sys.stderr
-            )
-
-            # Resize gambar ke 299x299 menggunakan interpolasi bilinear
-            img = cv2.resize(img, IMG_SIZE, interpolation=cv2.INTER_LINEAR)
-            # Normalisasi nilai pixel ke range [0, 1]
-            img = img / 255.0
-
-            # Simpan gambar yang telah diproses
-            save_preprocessed_image(img, split_ratio, img_type, filename)
-
-        else:
-            # Untuk gambar dengan ukuran selain 32x32
-            img = cv2.resize(img, IMG_SIZE, interpolation=cv2.INTER_LINEAR)
-            img = img / 255.0
-
-            # Simpan gambar yang telah diproses
-            save_preprocessed_image(img, split_ratio, img_type, filename)
-
-        return img
-
-    except Exception as e:
-        # Jika error saat processing gambar
-        print(f"Error processing image {image_path}: {e}", file=sys.stderr)
-        return None
-
-
+# ---------------------------------------------------------------------------
+# Preprocessing & data
+# ---------------------------------------------------------------------------
 def calculate_bilinear_interpolation_example():
     """
-    Menghitung contoh interpolasi bilinear untuk demonstrasi.
-    Menunjukkan metode upsampling yang digunakan pada gambar 32x32.
-    
-    Returns:
-        result: Hasil perhitungan interpolasi
+    Contoh perhitungan interpolasi bilinear (dokumentasi metode upsampling
+    32x32 -> 299x299 yang dipakai cv2.INTER_LINEAR).
     """
-    # Matriks contoh 2x2 pixel
     pixels = np.array([[50, 70], [30, 90]], dtype=np.float32)
-
-    # Koordinat titik yang akan diinterpolasi (tengah-tengah)
     x, y = 0.5, 0.5
-
-    # Rumus interpolasi bilinear
     result = (
         (1 - x) * (1 - y) * pixels[0, 0]
         + x * (1 - y) * pixels[0, 1]
         + (1 - x) * y * pixels[1, 0]
         + x * y * pixels[1, 1]
     )
-
-    # Cetak informasi demonstrasi
-    print(f"Contoh perhitungan interpolasi bilinear:", file=sys.stderr)
-    print(f"Matriks input 2x2:\n{pixels}", file=sys.stderr)
-    print(f"Hasil interpolasi di (0.5, 0.5): {result}", file=sys.stderr)
-
-    return result
+    log("Contoh perhitungan interpolasi bilinear:")
+    log(f"Matriks input 2x2:\n{pixels}")
+    log(f"Hasil interpolasi di (0.5, 0.5): {result}")
+    return float(result)
 
 
-def load_data(split_ratio):
+def save_preprocessed_image(image_path, split_ratio, img_type, filename):
     """
-    Memuat data gambar dari database dan memprosesnya.
-    
-    Args:
-        split_ratio: Rasio split data yang akan dimuat
-    
-    Returns:
-        Tuple berisi data training, testing, labels, dan metadata
+    (Opsional, TRAIN_SAVE_PREPROCESSED=1) Simpan hasil resize 299x299 ke
+    storage/images/<split>/<type>/ untuk keperluan dokumentasi.
     """
-    # Setup koneksi database
-    conn, cursor = setup_database()
-    if not conn:
-        return None, None, None, None, None, None
-
     try:
-        # Path ke storage gambar
-        STORAGE_PATH = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "../storage/app/public")
-        )
-        print(f"Storage path: {STORAGE_PATH}", file=sys.stderr)
-
-        # Hitung contoh interpolasi untuk demonstrasi
-        interpolation_example = calculate_bilinear_interpolation_example()
-
-        # Query database untuk mendapatkan data training
-        cursor.execute(
-            "SELECT filename, path, type FROM images WHERE split = 'train' AND split_ratio = %s",
-            (split_ratio,),
-        )
-        train_rows = cursor.fetchall()
-
-        # Query database untuk mendapatkan data testing
-        cursor.execute(
-            "SELECT filename, path, type FROM images WHERE split = 'test' AND split_ratio = %s",
-            (split_ratio,),
-        )
-        test_rows = cursor.fetchall()
-
-        # Inisialisasi list untuk data training dan testing
-        X_train, y_train, train_filenames = [], [], []
-        X_test, y_test, test_filenames, test_types = [], [], [], []
-
-        # Proses gambar training
-        print(f"Processing {len(train_rows)} training images...", file=sys.stderr)
-        for i, (filename, path, typ) in enumerate(train_rows):
-            full_path = os.path.join(STORAGE_PATH, path)
-            if os.path.exists(full_path):
-                # Process dan resize gambar
-                img = resize_image(full_path, split_ratio, typ, filename)
-                if img is not None:
-                    X_train.append(img)  # Tambahkan gambar ke data training
-                    # Beri label: 0 untuk real, 1 untuk fake
-                    label = 0 if typ == "real" else 1
-                    y_train.append(label)  # Tambahkan label
-                    train_filenames.append(filename)  # Simpan nama file
-
-                    # Cetak progress setiap 10 gambar
-                    if (i + 1) % 10 == 0:
-                        print(
-                            f"Processed {i + 1}/{len(train_rows)} training images",
-                            file=sys.stderr,
-                        )
-
-        # Proses gambar testing
-        print(f"Processing {len(test_rows)} test images...", file=sys.stderr)
-        for i, (filename, path, typ) in enumerate(test_rows):
-            full_path = os.path.join(STORAGE_PATH, path)
-            if os.path.exists(full_path):
-                # Process dan resize gambar
-                img = resize_image(full_path, split_ratio, typ, filename)
-                if img is not None:
-                    X_test.append(img)  # Tambahkan gambar ke data testing
-                    # Beri label: 0 untuk real, 1 untuk fake
-                    label = 0 if typ == "real" else 1
-                    y_test.append(label)  # Tambahkan label
-                    test_filenames.append(filename)  # Simpan nama file
-                    test_types.append(typ)  # Simpan tipe gambar
-
-                    # Cetak progress setiap 10 gambar
-                    if (i + 1) % 10 == 0:
-                        print(
-                            f"Processed {i + 1}/{len(test_rows)} test images",
-                            file=sys.stderr,
-                        )
-
-        # Validasi bahwa data berhasil dimuat
-        if len(X_train) == 0 or len(X_test) == 0:
-            raise ValueError(
-                f"No images loaded from database for split ratio {split_ratio}"
-            )
-
-        # Cetak informasi tentang data yang dimuat
-        print(
-            f"Loaded {len(X_train)} train and {len(X_test)} test images for split ratio {split_ratio}",
-            file=sys.stderr,
-        )
-
-        # Cetak informasi tentang upsampling yang dilakukan
-        print(f"Upsampling scale factor: {299/32:.2f}x", file=sys.stderr)
-        print(f"Interpolation method: INTER_LINEAR (Bilinear)", file=sys.stderr)
-
-        # Return data dalam format numpy array
-        return (
-            np.array(X_train),
-            np.array(X_test),
-            np.array(y_train),
-            np.array(y_test),
-            test_filenames,
-            test_types,
-        )
-
+        save_dir = os.path.join(PREPROCESSED_DIR, str(split_ratio), img_type)
+        os.makedirs(save_dir, exist_ok=True)
+        resized = resize_rgb(read_image_rgb(image_path))
+        cv2.imwrite(os.path.join(save_dir, filename), cv2.cvtColor(resized, cv2.COLOR_RGB2BGR))
     except Exception as e:
-        # Jika error saat loading data
-        print(f"Error loading data: {e}", file=sys.stderr)
-        return None, None, None, None, None, None
+        log(f"Gagal menyimpan gambar preprocessed {image_path}: {e}")
+
+
+def fetch_rows(split_ratio):
+    """Ambil daftar gambar train & test dari database."""
+    cfg = db_config()
+    if not cfg["database"]:
+        raise RuntimeError("DB_DATABASE tidak diset (environment / .env)")
+
+    conn = mysql.connector.connect(**cfg)
+    try:
+        cursor = conn.cursor()
+        rows = {}
+        for split in ("train", "test"):
+            cursor.execute(
+                "SELECT filename, path, type FROM images WHERE split = %s AND split_ratio = %s",
+                (split, split_ratio),
+            )
+            rows[split] = cursor.fetchall()
+        cursor.close()
+        return rows["train"], rows["test"]
     finally:
-        # Pastikan koneksi database ditutup
-        if conn:
-            cursor.close()
-            conn.close()
+        conn.close()
 
 
+def collect_items(rows, split_ratio):
+    """
+    Ubah baris DB menjadi list (path, label, filename). Label: 0 = real, 1 = fake.
+    File yang hilang / tidak bisa dibaca dilewati.
+    """
+    items = []
+    for filename, path, typ in rows:
+        full_path = os.path.join(STORAGE_PATH, path)
+        if not os.path.exists(full_path) or not cv2.haveImageReader(full_path):
+            log(f"Lewati file tidak valid: {full_path}")
+            continue
+        if SAVE_PREPROCESSED:
+            save_preprocessed_image(full_path, split_ratio, typ, filename)
+        items.append((full_path, 0 if typ == "real" else 1, filename))
+    return items
+
+
+def _load_numpy(path_bytes):
+    arr, _ = load_and_preprocess(path_bytes.decode("utf-8"))
+    return arr
+
+
+def make_dataset(items, shuffle=False):
+    """
+    tf.data pipeline: gambar dibaca per batch dari disk, bukan dimuat
+    seluruhnya ke RAM.
+    """
+    paths = [p for p, _, _ in items]
+    labels = np.array([l for _, l, _ in items], dtype=np.float32)
+    ds = tf.data.Dataset.from_tensor_slices((paths, labels))
+    if shuffle:
+        ds = ds.shuffle(len(paths), seed=SEED, reshuffle_each_iteration=True)
+
+    def load(path, label):
+        img = tf.numpy_function(_load_numpy, [path], tf.float32)
+        img = tf.ensure_shape(img, (*IMG_SIZE, 3))
+        return img, label
+
+    return ds.map(load, num_parallel_calls=tf.data.AUTOTUNE).batch(BATCH_SIZE).prefetch(tf.data.AUTOTUNE)
+
+
+# ---------------------------------------------------------------------------
+# Model
+# ---------------------------------------------------------------------------
 def build_model():
     """
-    Membangun model Xception untuk klasifikasi gambar real/fake.
-    
-    Returns:
-        model: Model Xception yang telah dikompilasi
+    Xception (ImageNet) + classifier head biner.
+    Augmentasi dibuat ringan dan tidak me-resample piksel (flip & kontras),
+    supaya artefak halus khas gambar AI tetap utuh.
+    Layer augmentasi hanya aktif saat training.
     """
-    # Gunakan Xception pre-trained dengan weights ImageNet
-    base_model = Xception(
-        weights="imagenet",  # Weight pre-trained
-        include_top=False,  # Tidak include top layer (fully connected)
-        input_shape=(299, 299, 3)  # Shape input yang diharapkan
-    )
-    base_model.trainable = False  # Freeze base model (tidak di-training)
+    inputs = keras.Input(shape=(*IMG_SIZE, 3))
+    x = layers.RandomFlip("horizontal", seed=SEED)(inputs)
+    x = layers.RandomContrast(0.1, seed=SEED)(x)
 
-    # Tambahkan custom layers di atas base model
-    x = base_model.output
-    x = GlobalAveragePooling2D()(x)  # Global average pooling
-    x = Dense(64, activation="relu")(x)  # Fully connected layer dengan 64 neuron
-    x = Dropout(0.5)(x)  # Dropout untuk mengurangi overfitting
-    x = Dense(32, activation="relu")(x)  # Fully connected layer dengan 32 neuron
-    x = Dropout(0.3)(x)  # Dropout lagi
-    x = Dense(1, activation="sigmoid")(x)  # Output layer dengan aktivasi sigmoid (binary classification)
+    base_model = Xception(weights="imagenet", include_top=False, input_shape=(*IMG_SIZE, 3))
+    base_model.trainable = False
+    # training=False: BatchNorm tetap mode inference, juga saat fine-tuning
+    x = base_model(x, training=False)
 
-    # Bangun model lengkap
-    model = Model(inputs=base_model.input, outputs=x)
-    # Kompilasi model dengan optimizer Adam dan binary crossentropy loss
+    x = layers.GlobalAveragePooling2D()(x)
+    x = layers.Dropout(0.3)(x)
+    x = layers.Dense(128, activation="relu")(x)
+    x = layers.Dropout(0.3)(x)
+    outputs = layers.Dense(1, activation="sigmoid")(x)
+
+    model = keras.Model(inputs, outputs)
+    return model, base_model
+
+
+def compile_model(model, learning_rate):
     model.compile(
-        optimizer=Adam(learning_rate=0.0001),
+        optimizer=Adam(learning_rate=learning_rate),
         loss="binary_crossentropy",
-        metrics=["accuracy"],
+        metrics=["accuracy", keras.metrics.AUC(name="auc")],
     )
-    return model
 
 
-def delete_old_models(split_percentage):
-    """
-    Menghapus model lama sebelum training dimulai untuk menghemat storage.
-    
-    Args:
-        split_percentage: Rasio split untuk mengidentifikasi model yang akan dihapus
-    """
-    try:
-        model_dir = os.path.join(os.path.dirname(__file__), "model")
-        if os.path.exists(model_dir):
-            # Cari file model dengan pattern tertentu
-            model_pattern = os.path.join(model_dir, f"xception_model_{split_percentage}*")
-            model_files = glob.glob(model_pattern)
-            
-            # Hapus setiap file model yang ditemukan
-            for model_file in model_files:
-                try:
-                    os.remove(model_file)
-                    print(f"Deleted old model: {model_file}", file=sys.stderr)
-                except Exception as e:
-                    print(f"Error deleting model {model_file}: {e}", file=sys.stderr)
-                    
-            # Cari dan hapus file checkpoint jika ada
-            checkpoint_pattern = os.path.join(model_dir, f"*{split_percentage}*")
-            checkpoint_files = glob.glob(checkpoint_pattern)
-            
-            for checkpoint_file in checkpoint_files:
-                try:
-                    if os.path.isfile(checkpoint_file):
-                        os.remove(checkpoint_file)
-                        print(f"Deleted old checkpoint: {checkpoint_file}", file=sys.stderr)
-                except Exception as e:
-                    print(f"Error deleting checkpoint {checkpoint_file}: {e}", file=sys.stderr)
-    except Exception as e:
-        print(f"Error in delete_old_models: {e}", file=sys.stderr)
+class StderrLogger(Callback):
+    """Tulis progress tiap epoch ke stderr (stdout dicadangkan untuk JSON)."""
+
+    def __init__(self, phase):
+        super().__init__()
+        self.phase = phase
+
+    def on_epoch_end(self, epoch, logs=None):
+        logs = logs or {}
+        metrics = ", ".join(f"{k}={v:.4f}" for k, v in logs.items() if isinstance(v, (int, float)))
+        log(f"[{self.phase}] epoch {epoch + 1}: {metrics}")
 
 
-def train_model(split_percentage):
-    """
-    Fungsi utama untuk training model Xception.
-    
-    Args:
-        split_percentage: Rasio split data untuk training
-    
-    Returns:
-        Dictionary berisi hasil training dan evaluasi
-    """
-    try:
-        # Hapus model lama sebelum memulai training
-        delete_old_models(split_percentage)
-        
-        # Load data dari database
-        print(f"Loading data for split ratio: {split_percentage}...", file=sys.stderr)
-        X_train, X_test, y_train, y_test, test_filenames, test_types = load_data(
-            split_percentage
-        )
+def make_callbacks(phase, has_validation):
+    monitor = "val_loss" if has_validation else "loss"
+    return [
+        EarlyStopping(monitor=monitor, patience=3, restore_best_weights=True),
+        ReduceLROnPlateau(monitor=monitor, factor=0.5, patience=2, min_lr=1e-7),
+        StderrLogger(phase),
+    ]
 
-        # Validasi bahwa data berhasil dimuat
-        if X_train is None:
-            return {
-                "error": f"Failed to load data from database for split ratio {split_percentage}"
-            }
 
-        # Bangun model Xception
-        print("Building model...", file=sys.stderr)
-        model = build_model()
+def class_weights(labels):
+    """Bobot kelas agar dataset tidak seimbang tetap adil."""
+    labels = np.asarray(labels)
+    total = len(labels)
+    weights = {}
+    for cls in (0, 1):
+        count = int((labels == cls).sum())
+        weights[cls] = total / (2.0 * count) if count else 1.0
+    return weights
 
-        # Training model
-        print("Training model...", file=sys.stderr)
 
-        history = model.fit(
-            X_train,
-            y_train,
-            epochs=EPOCHS,  # Jumlah epoch
-            batch_size=BATCH_SIZE,  # Ukuran batch
-            validation_data=(X_test, y_test),  # Data validasi
-            verbose=0,  # Non-verbose output
-        )
+# ---------------------------------------------------------------------------
+# Training
+# ---------------------------------------------------------------------------
+def train_model(split_ratio):
+    keras.utils.set_random_seed(SEED)
+    calculate_bilinear_interpolation_example()
 
-        # Lakukan prediksi pada data testing
-        print("Making predictions...", file=sys.stderr)
-        y_pred_proba = model.predict(X_test, verbose=0)  # Probabilitas prediksi
-        y_pred = (y_pred_proba > 0.5).astype("int32").flatten()  # Konversi ke binary prediction
+    log(f"Memuat data untuk split ratio {split_ratio}...")
+    train_rows, test_rows = fetch_rows(split_ratio)
+    train_items = collect_items(train_rows, split_ratio)
+    test_items = collect_items(test_rows, split_ratio)
 
-        # Hitung berbagai metrik evaluasi
-        accuracy = accuracy_score(y_test, y_pred)  # Akurasi
-        precision = precision_score(y_test, y_pred, zero_division=0)  # Precision
-        recall = recall_score(y_test, y_pred, zero_division=0)  # Recall
-        f1 = f1_score(y_test, y_pred, zero_division=0)  # F1-score
-        cm = confusion_matrix(y_test, y_pred)  # Confusion matrix
-        
-        # Calculate AUC-ROC curve
-        fpr, tpr, _ = roc_curve(y_test, y_pred_proba)  # ROC curve
-        auc_roc = auc(fpr, tpr)  # AUC score
+    if not train_items or not test_items:
+        return {"error": f"Tidak ada gambar yang bisa dimuat untuk split ratio {split_ratio}"}
 
-        # Siapkan detail predictions untuk setiap gambar test
-        predictions = []
-        for i in range(len(test_filenames)):
-            # Konversi prediksi numerik ke label
-            pred_label = "real" if y_pred[i] == 0 else "fake"
-            # Confidence score
-            confidence = float(y_pred_proba[i][0])
-
-            # Tambahkan ke list predictions
-            predictions.append(
-                {
-                    "filename": test_filenames[i],
-                    "prediction": pred_label,
-                    "confidence": confidence,
-                }
+    # Validasi diambil dari data TRAIN (stratified). Data TEST hanya dipakai
+    # sekali di akhir untuk evaluasi, supaya metrik tidak bias.
+    val_items = []
+    if VAL_FRACTION > 0:
+        try:
+            train_items, val_items = train_test_split(
+                train_items,
+                test_size=VAL_FRACTION,
+                stratify=[l for _, l, _ in train_items],
+                random_state=SEED,
             )
+        except ValueError as e:
+            log(f"Data terlalu sedikit untuk set validasi, dilewati: {e}")
+            val_items = []
 
-        # Simpan model yang telah ditraining
-        model_dir = os.path.join(os.path.dirname(__file__), "model")
-        os.makedirs(model_dir, exist_ok=True)  # Buat direktori jika belum ada
-        model_path = os.path.join(model_dir, f"xception_model_{split_percentage}.h5")
-        save_model(model, model_path)  # Simpan model
-        print(f"Model saved to {model_path}", file=sys.stderr)
+    log(f"Data: {len(train_items)} train, {len(val_items)} validasi, {len(test_items)} test")
+    log(f"Upsampling scale factor (untuk gambar 32x32): {299 / 32:.2f}x, interpolasi INTER_LINEAR")
 
-        # Siapkan hasil training dalam format dictionary
-        results = {
-            "accuracy": float(accuracy),
-            "precision": float(precision),
-            "recall": float(recall),
-            "f1_score": float(f1),
-            "auc_roc": float(auc_roc),
-            "confusion_matrix": cm.tolist(),  # Konversi numpy array ke list
-            "split_ratio": split_percentage,
-            "predictions": predictions,  # Detail predictions per gambar
-            "preprocessing_info": {  # Informasi tentang preprocessing
-                "method": "bilinear_interpolation",
-                "input_size": "32x32 (AI generated)",
-                "output_size": "299x299",
-                "scale_factor": 299 / 32,
-                "interpolation_type": "INTER_LINEAR",
-            },
-        }
+    train_ds = make_dataset(train_items, shuffle=True)
+    val_ds = make_dataset(val_items) if val_items else None
+    test_ds = make_dataset(test_items)
+    weights = class_weights([l for _, l, _ in train_items])
 
-        print("Training completed successfully!", file=sys.stderr)
-        return results
+    model, base_model = build_model()
 
-    except Exception as e:
-        # Jika terjadi error selama training
-        error_msg = f"Error in train_model: {str(e)}\n{traceback.format_exc()}"
-        print(error_msg, file=sys.stderr)
-        return {"error": error_msg}
+    # Tahap 1: latih classifier head, base Xception dibekukan
+    log("Tahap 1: training classifier head...")
+    compile_model(model, 1e-3)
+    h1 = model.fit(
+        train_ds,
+        validation_data=val_ds,
+        epochs=HEAD_EPOCHS,
+        class_weight=weights,
+        callbacks=make_callbacks("head", val_ds is not None),
+        verbose=0,
+    )
+
+    # Tahap 2: fine-tuning blok akhir Xception dengan learning rate kecil
+    epochs_fine = 0
+    if FINE_TUNE_EPOCHS > 0 and FINE_TUNE_LAYERS > 0:
+        log(f"Tahap 2: fine-tuning {FINE_TUNE_LAYERS} layer terakhir Xception...")
+        base_model.trainable = True
+        for layer in base_model.layers[:-FINE_TUNE_LAYERS]:
+            layer.trainable = False
+        for layer in base_model.layers:
+            if isinstance(layer, layers.BatchNormalization):
+                layer.trainable = False
+        compile_model(model, 1e-5)
+        h2 = model.fit(
+            train_ds,
+            validation_data=val_ds,
+            epochs=FINE_TUNE_EPOCHS,
+            class_weight=weights,
+            callbacks=make_callbacks("fine-tune", val_ds is not None),
+            verbose=0,
+        )
+        epochs_fine = len(h2.history.get("loss", []))
+
+    # Evaluasi pada data test
+    log("Evaluasi pada data test...")
+    y_test = np.array([l for _, l, _ in test_items], dtype=np.int32)
+    prob_fake = model.predict(test_ds, verbose=0).reshape(-1)
+    y_pred = (prob_fake > 0.5).astype(np.int32)
+
+    accuracy = accuracy_score(y_test, y_pred)
+    precision = precision_score(y_test, y_pred, zero_division=0)
+    recall = recall_score(y_test, y_pred, zero_division=0)
+    f1 = f1_score(y_test, y_pred, zero_division=0)
+    cm = confusion_matrix(y_test, y_pred, labels=[0, 1])
+    if len(np.unique(y_test)) > 1:
+        fpr, tpr, _ = roc_curve(y_test, prob_fake)
+        auc_roc = auc(fpr, tpr)
+    else:
+        auc_roc = 0.0  # AUC tidak terdefinisi jika test hanya berisi satu kelas
+
+    predictions = []
+    for (_, _, filename), p_fake, pred in zip(test_items, prob_fake, y_pred):
+        label = "fake" if pred == 1 else "real"
+        predictions.append({
+            "filename": filename,
+            "prediction": label,
+            # confidence = keyakinan terhadap label yang diprediksi (0-1)
+            "confidence": float(p_fake if label == "fake" else 1.0 - p_fake),
+            "prob_fake": float(p_fake),
+        })
+
+    # Simpan model ke file sementara lalu ganti model lama secara atomic,
+    # supaya model lama tidak hilang jika training gagal.
+    os.makedirs(MODEL_DIR, exist_ok=True)
+    final_path = model_path(split_ratio)
+    tmp_path = os.path.join(MODEL_DIR, f"_tmp_xception_{split_ratio}.h5")
+    model.save(tmp_path)
+    os.replace(tmp_path, final_path)
+    log(f"Model disimpan ke {final_path}")
+
+    return {
+        "accuracy": float(accuracy),
+        "precision": float(precision),
+        "recall": float(recall),
+        "f1_score": float(f1),
+        "auc_roc": float(auc_roc),
+        "confusion_matrix": cm.tolist(),
+        "split_ratio": split_ratio,
+        "predictions": predictions,
+        "training_info": {
+            "train_images": len(train_items),
+            "val_images": len(val_items),
+            "test_images": len(test_items),
+            "head_epochs_run": len(h1.history.get("loss", [])),
+            "fine_tune_epochs_run": epochs_fine,
+            "batch_size": BATCH_SIZE,
+        },
+        "preprocessing_info": {
+            "method": "bilinear_interpolation",
+            "output_size": "299x299",
+            "scale_factor_32px": 299 / 32,
+            "interpolation_type": "INTER_LINEAR",
+            "color": "RGB",
+            "normalization": "xception preprocess_input ([-1, 1])",
+        },
+    }
 
 
 if __name__ == "__main__":
-    """
-    Entry point utama ketika script dijalankan langsung.
-    """
     try:
-        # Parse argument command line (split ratio)
-        if len(sys.argv) < 2:
-            split_percentage = 80  # Default value jika tidak ada argument
-        else:
-            split_percentage = int(sys.argv[1])  # Ambil dari command line
-
-        # Mulai training
-        print(f"Starting training with split: {split_percentage}%", file=sys.stderr)
-        results = train_model(split_percentage)
-
-        # Output hasil dalam format JSON
-        print(json.dumps(results))
-
+        split = int(sys.argv[1]) if len(sys.argv) > 1 else 80
+        log(f"Mulai training dengan split {split}%")
+        result = train_model(split)
+        emit_result(result)
+        sys.exit(1 if "error" in result else 0)
     except Exception as e:
-        # Handle error di main function
-        error_msg = f"Error in main: {str(e)}\n{traceback.format_exc()}"
-        print(error_msg, file=sys.stderr)
-        print(json.dumps({"error": error_msg}))
+        error_msg = f"Error saat training: {e}\n{traceback.format_exc()}"
+        log(error_msg)
+        emit_result({"error": error_msg})
+        sys.exit(1)

@@ -1,61 +1,127 @@
-<p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
+# Deteksi Gambar Buatan AI dengan CNN Xception
 
-<p align="center">
-<a href="https://github.com/laravel/framework/actions"><img src="https://github.com/laravel/framework/workflows/tests/badge.svg" alt="Build Status"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/dt/laravel/framework" alt="Total Downloads"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/v/laravel/framework" alt="Latest Stable Version"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/l/laravel/framework" alt="License"></a>
-</p>
+Aplikasi web (Laravel 12 + Python/TensorFlow) untuk melatih dan menguji model
+**Xception** yang membedakan gambar **asli (real)** dan **buatan AI (fake)**.
 
-## About Laravel
+## Alur kerja
 
-Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
+```
+Upload ZIP dataset (folder real/ & fake/) + pilih split 70/80/90
+  └─ ProcessDatasetJob   ekstrak ZIP, acak, bagi train/test, simpan ke storage + tabel images
+      └─ TrainModelJob   python/train.py <split>
+            ├─ validasi diambil 15% dari data train (stratified)
+            ├─ tahap 1: latih classifier head (Xception dibekukan)
+            ├─ tahap 2: fine-tuning 30 layer terakhir Xception
+            ├─ evaluasi di data test: accuracy, precision, recall, F1, AUC-ROC, confusion matrix
+            └─ simpan python/model/xception_model_<split>.h5
 
-- [Simple, fast routing engine](https://laravel.com/docs/routing).
-- [Powerful dependency injection container](https://laravel.com/docs/container).
-- Multiple back-ends for [session](https://laravel.com/docs/session) and [cache](https://laravel.com/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/docs/eloquent).
-- Database agnostic [schema migrations](https://laravel.com/docs/migrations).
-- [Robust background job processing](https://laravel.com/docs/queues).
-- [Real-time event broadcasting](https://laravel.com/docs/broadcasting).
+Uji satu gambar → predict_server.py (instan, jika berjalan) atau predict.py (fallback CLI)
+```
 
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
+Preprocessing (sama persis untuk training & prediksi, lihat `python/common.py`):
+baca gambar → BGR ke **RGB** → resize **299×299** (bilinear, gambar 32×32 di-upsample 9,34×)
+→ normalisasi `xception.preprocess_input` ke rentang **[-1, 1]**.
 
-## Learning Laravel
+## Kebutuhan
 
-Laravel has the most extensive and thorough [documentation](https://laravel.com/docs) and video tutorial library of all modern web application frameworks, making it a breeze to get started with the framework.
+- PHP 8.2+ dengan ekstensi `zip`, `pdo_mysql`
+- Composer, Node.js (untuk `npm run dev`)
+- MySQL / MariaDB
+- Python 3.11 (venv di `python/venv`)
 
-You may also try the [Laravel Bootcamp](https://bootcamp.laravel.com), where you will be guided through building a modern Laravel application from scratch.
+## Instalasi
 
-If you don't feel like reading, [Laracasts](https://laracasts.com) can help. Laracasts contains thousands of video tutorials on a range of topics including Laravel, modern PHP, unit testing, and JavaScript. Boost your skills by digging into our comprehensive video library.
+```bash
+composer install
+npm install
+cp env.example .env
+php artisan key:generate
 
-## Laravel Sponsors
+# atur DB_* di .env, lalu:
+php artisan migrate
+php artisan storage:link
 
-We would like to extend our thanks to the following sponsors for funding Laravel development. If you are interested in becoming a sponsor, please visit the [Laravel Partners program](https://partners.laravel.com).
+# lingkungan Python
+python -m venv python/venv
+python/venv/Scripts/pip install -r python/requirements.txt      # Windows
+# python/venv/bin/pip install -r python/requirements.txt        # Linux/macOS
+```
 
-### Premium Partners
+`PYTHON_VENV_PATH` boleh dikosongkan; default-nya `python/venv/Scripts/python.exe`
+(Windows) atau `python/venv/bin/python`. Biarkan `PYTHON_PATH` kosong.
 
-- **[Vehikl](https://vehikl.com)**
-- **[Tighten Co.](https://tighten.co)**
-- **[Kirschbaum Development Group](https://kirschbaumdevelopment.com)**
-- **[64 Robots](https://64robots.com)**
-- **[Curotec](https://www.curotec.com/services/technologies/laravel)**
-- **[DevSquad](https://devsquad.com/hire-laravel-developers)**
-- **[Redberry](https://redberry.international/laravel-development)**
-- **[Active Logic](https://activelogic.com)**
+## Menjalankan
 
-## Contributing
+Cara termudah (server web, queue worker, prediction server, log & Vite sekaligus):
 
-Thank you for considering contributing to the Laravel framework! The contribution guide can be found in the [Laravel documentation](https://laravel.com/docs/contributions).
+```bash
+composer run dev
+```
 
-## Code of Conduct
+Atau jalankan manual di terminal terpisah:
 
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
+```bash
+php artisan serve
+php artisan queue:work --queue=training,default --tries=1 --timeout=11000
+php artisan predict:serve        # opsional, membuat prediksi satu gambar instan
+```
 
-## Security Vulnerabilities
+> **Penting:** `DB_QUEUE_RETRY_AFTER` di `.env` harus **lebih besar** dari `TRAIN_TIMEOUT`
+> (default 11500 > 10800). Jika tidak, job training yang masih berjalan akan diambil lagi
+> oleh worker dan training berjalan ganda.
 
-If you discover a security vulnerability within Laravel, please send an e-mail to Taylor Otwell via [taylor@laravel.com](mailto:taylor@laravel.com). All security vulnerabilities will be promptly addressed.
+## Format dataset ZIP
 
-## License
+ZIP harus berisi satu folder untuk gambar asli dan satu untuk gambar AI. Nama folder
+cukup mengandung kata `real` / `fake` (huruf besar/kecil bebas), di kedalaman berapa pun:
 
-The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+```
+dataset.zip
+└── train/
+    ├── REAL/   *.jpg|png|...
+    └── FAKE/   *.jpg|png|...
+```
+
+Folder yang namanya mengandung keduanya (mis. `real_vs_fake/`) diabaikan.
+Upload ulang untuk split yang sama akan menghapus dataset, file gambar, dan hasil training lama untuk split tersebut.
+
+## Konfigurasi (`.env`)
+
+| Variabel | Default | Keterangan |
+|---|---|---|
+| `PYTHON_VENV_PATH` | `python/venv/...` | Path python.exe dari venv |
+| `PREDICT_SERVER_PORT` | 8001 | Port `predict:serve` |
+| `TRAIN_TIMEOUT` | 10800 | Batas waktu training (detik) |
+| `DB_QUEUE_RETRY_AFTER` | 11500 | Harus > `TRAIN_TIMEOUT` |
+| `TRAIN_BATCH_SIZE` | 16 | Turunkan jika RAM/VRAM kurang |
+| `TRAIN_HEAD_EPOCHS` | 10 | Epoch maksimal tahap 1 (ada early stopping) |
+| `TRAIN_FINE_TUNE_EPOCHS` | 10 | Epoch maksimal tahap 2, `0` untuk menonaktifkan |
+| `TRAIN_FINE_TUNE_LAYERS` | 30 | Jumlah layer akhir Xception yang dilatih ulang |
+| `TRAIN_VAL_FRACTION` | 0.15 | Porsi data train untuk validasi |
+| `TRAIN_SAVE_PREPROCESSED` | 0 | `1` = simpan hasil resize 299×299 ke `storage/images/` |
+
+## Struktur kode
+
+| Lokasi | Isi |
+|---|---|
+| `app/Http/Controllers/UploadController.php` | Dashboard, upload, hasil, prediksi satu gambar |
+| `app/Services/DatasetImporter.php` | Ekstraksi ZIP (dengan proteksi zip-slip), pembagian train/test |
+| `app/Services/PythonRunner.php` | Menjalankan script Python dan membaca hasil JSON |
+| `app/Jobs/ProcessDatasetJob.php`, `TrainModelJob.php` | Job queue `training` |
+| `app/Console/Commands/PredictServe.php` | `php artisan predict:serve` |
+| `python/common.py` | Preprocessing & utilitas bersama |
+| `python/train.py`, `predict.py`, `predict_server.py` | Training & inference |
+
+Protokol Python ↔ Laravel: script menulis log ke **stderr** dan tepat **satu baris JSON** ke **stdout**.
+
+## Testing
+
+```bash
+php artisan test
+```
+
+## Catatan
+
+- Model yang dilatih sebelum perbaikan preprocessing (BGR, normalisasi /255) **tidak kompatibel**
+  dengan pipeline sekarang. Latih ulang setiap split.
+- Aplikasi belum memiliki autentikasi; jalankan hanya di lingkungan lokal / terpercaya.

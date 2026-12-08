@@ -1,196 +1,131 @@
+"""
+Server HTTP prediksi: model tetap di memori sehingga prediksi berikutnya instan.
+
+Jalankan sebagai proses tersendiri (bukan dari web request):
+    php artisan predict:serve
+    # atau langsung:
+    python predict_server.py 8001
+
+Endpoint:
+    GET /ping                                   -> status & model yang dimuat
+    GET /predict?image_path=...&split_ratio=80  -> hasil prediksi (JSON)
+
+Model dimuat ulang otomatis jika file .h5 berubah (mis. setelah training ulang).
+Server hanya listen di 127.0.0.1.
+"""
 import os
-import sys
+
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
 import json
+import sys
 import traceback
 import urllib.parse
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
 import numpy as np
-import cv2
 
-# Ensure stderr output is flushed immediately
-sys.stderr.reconfigure(line_buffering=True) if hasattr(sys.stderr, 'reconfigure') else None
-sys.stdout.reconfigure(line_buffering=True) if hasattr(sys.stdout, 'reconfigure') else None
-
-# Add current directory to Python path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import VALID_SPLITS, build_prediction, load_and_preprocess, log, model_path
 
 try:
-    import tensorflow as tf
     from tensorflow.keras.models import load_model
-    print("TensorFlow imported successfully.", file=sys.stderr)
+    log("TensorFlow berhasil di-import.")
 except ImportError as e:
-    print(json.dumps({"error": f"Import error: {e}"}), file=sys.stderr)
+    log(f"Import error: {e}")
     sys.exit(1)
 
+# split_ratio -> (model, mtime file saat dimuat)
 MODELS = {}
-model_dir = os.path.join(os.path.dirname(__file__), "model")
-IMG_SIZE = (299, 299)
 
-def load_existing_models():
-    """Cari dan muat model .h5 yang tersedia pada startup"""
-    for split in [70, 80, 90]:
-        model_path = os.path.join(model_dir, f"xception_model_{split}.h5")
-        if os.path.exists(model_path):
-            try:
-                print(f"Loading model for split {split} from {model_path}...", file=sys.stderr)
-                MODELS[split] = load_model(model_path)
-                print(f"Model {split} loaded successfully.", file=sys.stderr)
-            except Exception as e:
-                print(f"Error loading model {split}: {e}", file=sys.stderr)
 
-# Muat semua model yang sudah ada
-load_existing_models()
+def get_model(split_ratio):
+    """
+    Ambil model dari cache; muat (ulang) jika belum ada atau file .h5 berubah.
+    Mengembalikan None jika file model tidak ada.
+    """
+    path = model_path(split_ratio)
+    if not os.path.exists(path):
+        MODELS.pop(split_ratio, None)
+        return None
 
-def preprocess_image(image_path):
-    """Preprocessing gambar persis seperti predict.py"""
-    try:
-        img = cv2.imread(image_path)
-        if img is None:
-            raise ValueError(f"Gagal membaca gambar: {image_path}")
+    mtime = os.path.getmtime(path)
+    cached = MODELS.get(split_ratio)
+    if cached is None or cached[1] != mtime:
+        log(f"Memuat model split {split_ratio} dari {path}...")
+        MODELS[split_ratio] = (load_model(path), mtime)
+        log(f"Model split {split_ratio} siap.")
+    return MODELS[split_ratio][0]
 
-        original_height, original_width = img.shape[:2]
-        original_size = (original_height, original_width)
 
-        # Resize ke 299x299 (input size Xception)
-        img_resized = cv2.resize(img, IMG_SIZE, interpolation=cv2.INTER_LINEAR)
+def preload_models():
+    for split in VALID_SPLITS:
+        try:
+            get_model(split)
+        except Exception as e:
+            log(f"Gagal memuat model {split}: {e}")
 
-        # Normalisasi ke [0, 1]
-        img_normalized = img_resized / 255.0
-
-        # Tambahkan dimensi batch [1, 299, 299, 3]
-        img_array = np.expand_dims(img_normalized, axis=0)
-
-        return img_array, original_size
-    except Exception as e:
-        raise ValueError(f"Error preprocessing gambar: {str(e)}")
 
 class PredictHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
-        # Tulis log request ke stderr agar tidak bentrok dengan stdout
-        print(f"[Server Log] {format % args}", file=sys.stderr)
+        log(f"[Server] {format % args}")
+
+    def _json(self, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
-        parsed_url = urllib.parse.urlparse(self.path)
-        
-        # Endpoint PING
-        if parsed_url.path == '/ping':
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({"status": "ok", "loaded_models": list(MODELS.keys())}).encode('utf-8'))
-            return
+        parsed = urllib.parse.urlparse(self.path)
 
-        # Endpoint PREDICT
-        if parsed_url.path == '/predict':
-            params = urllib.parse.parse_qs(parsed_url.query)
-            image_path = params.get('image_path', [None])[0]
-            split_ratio_str = params.get('split_ratio', [None])[0]
+        if parsed.path == "/ping":
+            return self._json(200, {"status": "ok", "loaded_models": sorted(MODELS.keys())})
 
-            if not image_path or not split_ratio_str:
-                self.send_response(400)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": "Missing image_path or split_ratio"}).encode('utf-8'))
-                return
+        if parsed.path != "/predict":
+            return self._json(404, {"error": "Endpoint not found"})
 
-            try:
-                split_ratio = int(split_ratio_str)
-            except ValueError:
-                self.send_response(400)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": "Invalid split_ratio"}).encode('utf-8'))
-                return
+        params = urllib.parse.parse_qs(parsed.query)
+        image_path = params.get("image_path", [None])[0]
+        split_str = params.get("split_ratio", [None])[0]
 
-            # Cek jika model belum di-load, coba muat on-demand
-            if split_ratio not in MODELS:
-                model_path = os.path.join(model_dir, f"xception_model_{split_ratio}.h5")
-                if os.path.exists(model_path):
-                    try:
-                        print(f"Loading model split {split_ratio} on-demand...", file=sys.stderr)
-                        MODELS[split_ratio] = load_model(model_path)
-                        print(f"Model split {split_ratio} loaded successfully on-demand.", file=sys.stderr)
-                    except Exception as e:
-                        self.send_response(500)
-                        self.send_header('Content-Type', 'application/json')
-                        self.end_headers()
-                        self.wfile.write(json.dumps({"error": f"Failed to load model: {str(e)}"}).encode('utf-8'))
-                        return
-                else:
-                    self.send_response(404)
-                    self.send_header('Content-Type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"error": f"Model file for split {split_ratio} not found at {model_path}"}).encode('utf-8'))
-                    return
+        if not image_path or not split_str:
+            return self._json(400, {"error": "Missing image_path or split_ratio"})
+        try:
+            split = int(split_str)
+        except ValueError:
+            return self._json(400, {"error": "Invalid split_ratio"})
+        if split not in VALID_SPLITS:
+            return self._json(400, {"error": f"Split ratio tidak valid: {split}"})
+        if not os.path.isfile(image_path):
+            return self._json(404, {"error": f"File gambar tidak ditemukan: {image_path}"})
 
-            # Proses prediksi
-            try:
-                if not os.path.exists(image_path):
-                    self.send_response(404)
-                    self.send_header('Content-Type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"error": f"File gambar tidak ditemukan: {image_path}"}).encode('utf-8'))
-                    return
+        try:
+            model = get_model(split)
+            if model is None:
+                return self._json(404, {"error": f"Model untuk split ratio {split} belum ditraining."})
 
-                model = MODELS[split_ratio]
-                img_array, original_size = preprocess_image(image_path)
-                
-                # Jalankan prediksi
-                prediction_proba = model.predict(img_array, verbose=0)
-                confidence_fake = float(prediction_proba[0][0])
-                confidence_real = 1.0 - confidence_fake
+            img, original_size = load_and_preprocess(image_path)
+            prob_fake = model.predict(np.expand_dims(img, 0), verbose=0)[0][0]
+            return self._json(200, build_prediction(prob_fake, split, original_size, model_path(split)))
+        except Exception as e:
+            return self._json(500, {"error": str(e), "traceback": traceback.format_exc()})
 
-                if confidence_fake > 0.5:
-                    label = "fake"
-                    confidence = confidence_fake
-                else:
-                    label = "real"
-                    confidence = confidence_real
 
-                result = {
-                    "prediction": label,
-                    "confidence": round(confidence * 100, 2),
-                    "confidence_fake": round(confidence_fake * 100, 2),
-                    "confidence_real": round(confidence_real * 100, 2),
-                    "split_ratio": split_ratio,
-                    "original_size": {
-                        "width": original_size[1],
-                        "height": original_size[0]
-                    },
-                    "processed_size": {
-                        "width": IMG_SIZE[0],
-                        "height": IMG_SIZE[1]
-                    },
-                    "model_path": os.path.join(model_dir, f"xception_model_{split_ratio}.h5")
-                }
-
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps(result).encode('utf-8'))
-
-            except Exception as e:
-                self.send_response(500)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": str(e), "traceback": traceback.format_exc()}).encode('utf-8'))
-        else:
-            self.send_response(404)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({"error": "Endpoint not found"}).encode('utf-8'))
-
-def run(port=8001):
-    server_address = ('127.0.0.1', port)
-    httpd = HTTPServer(server_address, PredictHandler)
-    print(f"Starting prediction server on http://127.0.0.1:{port}", file=sys.stderr)
+def run(port):
+    preload_models()
+    httpd = HTTPServer(("127.0.0.1", port), PredictHandler)
+    log(f"Prediction server berjalan di http://127.0.0.1:{port}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\nStopping server...", file=sys.stderr)
+        log("Server dihentikan.")
+    finally:
         httpd.server_close()
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     port = 8001
     if len(sys.argv) > 1:
         try:

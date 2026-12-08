@@ -386,7 +386,13 @@
                                         <!-- Confusion Matrix Table -->
                                         <div class="col-md-6 mb-3 mb-md-0">
                                             @php
-                                                $confusion_matrix = json_decode($results->confusion_matrix, true);
+                                                // Data lama tersimpan sebagai string JSON (ter-encode dua kali), data baru sudah array
+                                                $cm = $results->confusion_matrix;
+                                                $cm = is_array($cm) ? $cm : (json_decode((string) $cm, true) ?: []);
+                                                $confusion_matrix = [
+                                                    [$cm[0][0] ?? 0, $cm[0][1] ?? 0],
+                                                    [$cm[1][0] ?? 0, $cm[1][1] ?? 0],
+                                                ];
                                             @endphp
                                             <div class="confusion-matrix">
                                                 <div class="matrix-header"></div>

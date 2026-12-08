@@ -14,6 +14,7 @@ class Image extends Model
         'path',
         'type',
         'split',
+        'split_ratio',
         'prediction',
         'confidence'
     ];
