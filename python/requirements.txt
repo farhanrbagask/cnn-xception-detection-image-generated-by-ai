@@ -1,6 +1,6 @@
-tensorflow
-numpy
-scikit-learn
-Pillow
-opencv-python
-mysql-connector-python
+# Diuji dengan: tensorflow 2.21, keras 3.14, numpy 2.4, opencv 4.13, scikit-learn 1.9, mysql-connector 9.7
+tensorflow>=2.16
+numpy>=1.26
+scikit-learn>=1.3
+opencv-python>=4.8
+mysql-connector-python>=8.0.32

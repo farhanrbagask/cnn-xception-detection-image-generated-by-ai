@@ -2,242 +2,104 @@
 
 namespace App\Jobs;
 
+use App\Models\TrainingResult;
+use App\Services\PythonRunner;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
-use Illuminate\Support\Facades\Log;
-use App\Models\TrainingResult;
-use App\Models\Image;
-use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Log;
+use Throwable;
 
-
+/**
+ * Menjalankan python/train.py untuk satu split ratio lalu menyimpan metrik
+ * dan prediksi per gambar ke database.
+ *
+ * Worker harus dijalankan dengan timeout yang cukup, contoh:
+ *   php artisan queue:work --queue=training,default --timeout=11000
+ * dan DB_QUEUE_RETRY_AFTER di .env harus lebih besar dari timeout tersebut.
+ */
 class TrainModelJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    protected $split;
+    /** Training tidak boleh diulang otomatis (mahal & bisa berjalan ganda). */
+    public $tries = 1;
 
-    /**
-     * Constructor untuk job training model
-     * 
-     * @param int $split Split ratio untuk training (90, 80, atau 70)
-     */
-    public function __construct($split)
+    public $timeout;
+
+    public $failOnTimeout = true;
+
+    public function __construct(public int $split)
     {
-        $this->split = $split;
-        $this->onQueue('training'); // Menetapkan job ke queue 'training'
+        // Sedikit lebih lama dari timeout proses Python agar job tidak dihentikan duluan
+        $this->timeout = (int) config('services.python.train_timeout') + 300;
+        $this->onQueue('training');
     }
 
-    /**
-     * Method utama yang dieksekusi ketika job dijalankan
-     * 
-     * Menangani seluruh proses training model machine learning
-     */
-    public function handle()
+    public function handle(PythonRunner $python): void
     {
-        Log::info("Starting training job with split: " . $this->split);
+        Log::info("Mulai training split {$this->split}");
 
-        try {
-            // Mendefinisikan path direktori Python dan script training
-            $pythonDir = base_path('python');
-            $trainScript = $pythonDir . '/train.py';
-            $modelDir = $pythonDir . '/model';
+        $result = $python->run('train.py', [$this->split], (int) config('services.python.train_timeout'));
 
-            // Menghapus model lama dengan split ratio yang sama
-            $this->deleteOldModel($modelDir, $this->split);
-
-            // Memvalidasi keberadaan script training
-            if (!file_exists($trainScript)) {
-                throw new \Exception("Train script not found at: " . $trainScript);
-            }
-
-            // Mendapatkan path Python executable dari environment variable
-            $pythonPath = env('PYTHON_VENV_PATH', 'C:\\Users\\Jijul\\AppData\\Local\\Programs\\Python\\Python311\\python.exe');
-
-            // Memvalidasi keberadaan Python executable
-            if (!file_exists($pythonPath)) {
-                throw new \Exception("Python executable not found at: " . $pythonPath);
-            }
-
-            // Menyiapkan environment variables untuk proses Python
-            // Gabungkan environment system agar Windows Sockets (SystemRoot, PATH, dll) tetap terbawa
-            $systemEnv = array_merge(
-                getenv() ?: [],
-                is_array($_SERVER) ? $_SERVER : []
-            );
-
-            // Filter environment yang valid saja
-            $cleanEnv = [];
-            foreach ($systemEnv as $key => $value) {
-                if (is_string($value) || is_numeric($value)) {
-                    $cleanEnv[$key] = (string) $value;
-                }
-            }
-
-            $env = array_merge($cleanEnv, [
-                'PYTHONPATH'                => env('PYTHON_PATH', 'C:\\Users\\LENOVO\\AppData\\Local\\Python\\pythoncore-3.11-64\\Lib\\site-packages'),
-                'TF_FORCE_GPU_ALLOW_GROWTH' => 'true', // Mengizinkan TensorFlow menggunakan GPU memory secara dinamis
+        DB::transaction(function () use ($result) {
+            $training = TrainingResult::create([
+                'accuracy' => $result['accuracy'] ?? 0,
+                'precision' => $result['precision'] ?? 0,
+                'recall' => $result['recall'] ?? 0,
+                'f1_score' => $result['f1_score'] ?? 0,
+                'auc_roc' => $result['auc_roc'] ?? 0,
+                'confusion_matrix' => $result['confusion_matrix'] ?? [],
+                'split_ratio' => $this->split,
             ]);
 
-            // Menjalankan proses training Python dengan timeout 3 jam (10800 detik)
-            $process = Process::timeout(10800)
-                ->env($env)
-                ->command([
-                    $pythonPath,
-                    $trainScript,
-                    (string) $this->split // Mengirim split ratio sebagai parameter
-                ]);
+            $this->updatePredictions($result['predictions'] ?? []);
 
-            // Menjalankan proses dan mendapatkan hasil
-            $result = $process->run();
+            Log::info("Training split {$this->split} selesai. Result ID {$training->id}", $result['training_info'] ?? []);
+        });
+    }
 
-            // Mengambil output standar dan error
-            $output = trim($result->output());
-            $errorOutput = trim($result->errorOutput());
-
-            // Log output dari proses Python
-            Log::info("Python output: " . $output);
-            if (!empty($errorOutput)) {
-                Log::warning("Python error output: " . $errorOutput);
-            }
-
-            // Memeriksa apakah proses berhasil
-            if (!$result->successful()) {
-                throw new \RuntimeException(
-                    "Python gagal dijalankan:\n" . $result->errorOutput()
-                );
-            }
-
-            // Membersihkan output dari kode escape ANSI (warna terminal)
-            $cleanedOutput = $this->removeAnsiEscapeCodes($output);
-
-            // Mencari dan mengekstrak JSON dari output
-            $jsonStart = strpos($cleanedOutput, '{');
-            $jsonEnd = strrpos($cleanedOutput, '}');
-
-            if ($jsonStart === false || $jsonEnd === false) {
-                Log::error("Raw output for debugging: " . $cleanedOutput);
-                throw new \Exception('No JSON found in output');
-            }
-
-            $jsonString = substr($cleanedOutput, $jsonStart, $jsonEnd - $jsonStart + 1);
-
-            // Mendecode JSON string ke array PHP
-            $resultData = json_decode($jsonString, true);
-
-            // Validasi JSON
-            if (!$resultData || json_last_error() !== JSON_ERROR_NONE) {
-                Log::error("Raw JSON string for debugging: " . $jsonString);
-                Log::error("JSON error: " . json_last_error_msg());
-                throw new \Exception('Invalid JSON output: ' . json_last_error_msg());
-            }
-
-            // Memeriksa jika ada error dalam hasil training
-            if (isset($resultData['error'])) {
-                throw new \Exception($resultData['error']);
-            }
-
-            // Menyimpan hasil training ke database menggunakan transaction
-            DB::transaction(function () use ($resultData) {
-                $trainingResult = TrainingResult::create([
-                    'accuracy'       => $resultData['accuracy'] ?? 0, // Akurasi model
-                    'precision'      => $resultData['precision'] ?? 0, // Presisi model
-                    'recall'         => $resultData['recall'] ?? 0, // Recall model
-                    'f1_score'       => $resultData['f1_score'] ?? 0, // F1-score model
-                    'auc_roc'        => $resultData['auc_roc'] ?? 0, // AUC-ROC score
-                    'confusion_matrix' => json_encode($resultData['confusion_matrix'] ?? []), // Confusion matrix
-                    'split_ratio'    => $this->split // Split ratio yang digunakan
-                ]);
-
-                Log::info("Training result saved with ID: " . $trainingResult->id);
-
-                // Memperbarui prediksi gambar jika ada
-                if (!empty($resultData['predictions'])) {
-                    $this->updatePredictions($resultData['predictions']);
-                    Log::info("Updated " . count($resultData['predictions']) . " predictions");
-                }
-            });
-
-            Log::info("Training completed successfully");
-        } catch (\Exception $e) {
-            // Menangani error dan melakukan logging
-            Log::error("Training job failed: " . $e->getMessage());
-            Log::error($e->getTraceAsString());
-            throw $e; // Melemparkan exception kembali untuk penanganan queue
-        }
+    public function failed(?Throwable $e): void
+    {
+        Log::error("Training split {$this->split} gagal: " . $e?->getMessage());
     }
 
     /**
-     * Menghapus model lama dengan split ratio yang sama
-     * 
-     * @param string $modelDir Direktori model
-     * @param int $split Split ratio
+     * Update prediksi & confidence per gambar dengan satu query per 500 gambar
+     * (sebelumnya satu query per gambar).
      */
-    private function deleteOldModel($modelDir, $split)
+    private function updatePredictions(array $predictions): void
     {
-        try {
-            if (File::exists($modelDir)) {
-                $modelFile = $modelDir . '/xception_model_' . $split . '.h5';
-                
-                // Menghapus file model utama
-                if (File::exists($modelFile)) {
-                    File::delete($modelFile);
-                    Log::info("Deleted old model: " . $modelFile);
-                }
-                
-                // Menghapus file model dengan pattern lainnya
-                $pattern = $modelDir . '/xception_model_' . $split . '*';
-                $files = glob($pattern);
-                foreach ($files as $file) {
-                    if (File::exists($file)) {
-                        File::delete($file);
-                        Log::info("Deleted old model file: " . $file);
-                    }
-                }
-            }
-        } catch (\Exception $e) {
-            Log::warning("Failed to delete old model: " . $e->getMessage());
-        }
-    }
+        $valid = array_filter($predictions, fn ($p) => isset($p['filename'], $p['prediction'], $p['confidence'])
+            && in_array($p['prediction'], ['real', 'fake'], true));
 
-    /**
-     * Menghapus kode escape ANSI dari string
-     * 
-     * @param string $string String yang mungkin mengandung kode ANSI
-     * @return string String yang telah dibersihkan
-     */
-    private function removeAnsiEscapeCodes($string)
-    {
-        return preg_replace('/\x1b\[[0-9;]*m/', '', $string);
-    }
+        foreach (array_chunk($valid, 500) as $chunk) {
+            $predictionCase = $confidenceCase = '';
+            $predictionBindings = $confidenceBindings = $filenames = [];
 
-    /**
-     * Memperbarui prediksi dan confidence score untuk gambar
-     * 
-     * @param array $predictions Array hasil prediksi dari model
-     */
-    private function updatePredictions($predictions)
-    {
-        $batchSize = 50; // Ukuran batch untuk update database
-        foreach (array_chunk($predictions, $batchSize) as $batch) {
-            foreach ($batch as $p) {
-                if (isset($p['filename']) && isset($p['prediction']) && isset($p['confidence'])) {
-                    // Memperbarui prediksi dan confidence untuk setiap gambar
-                    Image::where('filename', $p['filename'])
-                        ->where('split_ratio', $this->split)
-                        ->update([
-                            'prediction' => $p['prediction'], // Prediksi (real/fake)
-                            'confidence' => $p['confidence'] // Tingkat confidence
-                        ]);
-                }
+            foreach ($chunk as $p) {
+                $predictionCase .= ' WHEN ? THEN ?';
+                $confidenceCase .= ' WHEN ? THEN ?';
+                array_push($predictionBindings, $p['filename'], $p['prediction']);
+                array_push($confidenceBindings, $p['filename'], (float) $p['confidence']);
+                $filenames[] = $p['filename'];
             }
-            // Membersihkan memory setelah setiap batch
-            unset($batch);
-            gc_collect_cycles();
+
+            $placeholders = implode(',', array_fill(0, count($filenames), '?'));
+
+            DB::update(
+                "UPDATE images SET
+                    prediction = CASE filename{$predictionCase} END,
+                    confidence = CASE filename{$confidenceCase} END,
+                    updated_at = ?
+                 WHERE split_ratio = ? AND filename IN ({$placeholders})",
+                array_merge($predictionBindings, $confidenceBindings, [now(), $this->split], $filenames)
+            );
         }
+
+        Log::info('Prediksi diperbarui untuk ' . count($valid) . ' gambar');
     }
 }
