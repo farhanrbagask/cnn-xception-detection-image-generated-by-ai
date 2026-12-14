@@ -115,6 +115,14 @@ class UploadController extends Controller
     }
 
     /**
+     * Penjelasan CNN Xception beserta rumusnya. Contoh hitungan memakai training terbaru.
+     */
+    public function xception()
+    {
+        return view('xception', ['latest' => TrainingResult::latest()->first()]);
+    }
+
+    /**
      * Halaman uji satu gambar.
      */
     public function predictPage(PythonRunner $python)
@@ -146,10 +154,12 @@ class UploadController extends Controller
             $resultData = $python->predict(Storage::path($tempPath), $split);
 
             // Simpan preview ke public storage untuk ditampilkan
+            /** @var \Illuminate\Filesystem\FilesystemAdapter $publicDisk */
+            $publicDisk = Storage::disk('public');
             $previewPath = 'predict_previews/' . basename($tempPath);
-            Storage::disk('public')->put($previewPath, Storage::get($tempPath));
+            $publicDisk->put($previewPath, Storage::get($tempPath));
 
-            $resultData['preview_url'] = Storage::disk('public')->url($previewPath);
+            $resultData['preview_url'] = $publicDisk->url($previewPath);
             $resultData['original_filename'] = $imageFile->getClientOriginalName();
             $resultData['selected_split'] = $split;
 
