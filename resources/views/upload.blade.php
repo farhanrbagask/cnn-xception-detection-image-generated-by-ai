@@ -1,269 +1,122 @@
-<!DOCTYPE html>
-<html lang="en">
+@extends('layouts.app')
 
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>CNN Xception AI Detector</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
-    <style>
-        .sidebar {
-            min-height: 100vh;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-        }
+@section('title', 'Upload Dataset')
+@section('lead', 'Siapkan data latih untuk CNN Xception')
+@section('heading', 'Upload Dataset')
 
-        .sidebar .nav-link {
-            color: white;
-            padding: 15px 20px;
-            border-radius: 5px;
-            margin: 5px 0;
-            transition: all 0.3s;
-        }
+@php
+    // Batas efektif: yang terkecil antara php.ini dan validasi controller (1 GB)
+    $limitMb = (int) floor(min(Illuminate\Http\UploadedFile::getMaxFilesize(), 1024 ** 3) / 1024 ** 2);
+    $headEpochs = (int) config('services.python.training.TRAIN_HEAD_EPOCHS');
+    $fineEpochs = (int) config('services.python.training.TRAIN_FINE_TUNE_EPOCHS');
+    $fineLayers = (int) config('services.python.training.TRAIN_FINE_TUNE_LAYERS');
+@endphp
 
-        .sidebar .nav-link:hover {
-            background-color: rgba(255, 255, 255, 0.1);
-            transform: translateX(5px);
-        }
-
-        .sidebar .nav-link.active {
-            background-color: rgba(255, 255, 255, 0.2);
-        }
-
-        .main-content {
-            margin-left: 250px;
-            padding: 20px;
-            width: calc(100% - 250px);
-        }
-
-        .card-hover:hover {
-            transform: translateY(-5px);
-            transition: all 0.3s;
-            box-shadow: 0 8px 15px rgba(0, 0, 0, 0.1);
-        }
-
-        .icon-circle {
-            width: 50px;
-            height: 50px;
-            border-radius: 50%;
-            background-color: rgba(255, 255, 255, 0.2);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-        }
-
-        .upload-card {
-            border: 2px dashed #dee2e6;
-            transition: all 0.3s;
-        }
-
-        .upload-card:hover {
-            border-color: #667eea;
-            background-color: #f8f9fa;
-        }
-
-        .btn-upload {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            border: none;
-            color: white;
-            transition: all 0.3s;
-        }
-
-        .btn-upload:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 4px 8px rgba(102, 126, 234, 0.3);
-        }
-
-        .feature-icon {
-            font-size: 2rem;
-            margin-bottom: 15px;
-            color: #667eea;
-        }
-    </style>
-</head>
-
-<body>
-    <div class="d-flex">
-        <!-- Sidebar -->
-        <div class="sidebar fixed-top" style="width: 250px;">
-            <div class="p-3">
-                <h4 class="text-white text-center mb-4">
-                    <i class="fas fa-brain"></i> CNN AI Detector
-                </h4>
-                <ul class="nav flex-column">
-                    <li class="nav-item">
-                        <a class="nav-link {{ request()->routeIs('home') ? 'active' : '' }}" href="{{ route('home') }}">
-                            <i class="fas fa-tachometer-alt"></i> Dashboard
-                        </a>
-                    </li>
-                    <li class="nav-item">
-                        <a class="nav-link {{ request()->routeIs('upload.*') ? 'active' : '' }}"
-                            href="{{ route('upload.page') }}">
-                            <i class="fas fa-upload"></i> Upload Dataset
-                        </a>
-                    </li>
-                    <li class="nav-item">
-                        <a class="nav-link {{ request()->routeIs('results') ? 'active' : '' }}"
-                            href="{{ route('results') }}">
-                            <i class="fas fa-chart-bar"></i> Hasil Prediksi
-                        </a>
-                    </li>
-                    <li class="nav-item">
-                        <a class="nav-link {{ request()->routeIs('predict.image.*') ? 'active' : '' }}"
-                            href="{{ route('predict.image.page') }}">
-                            <i class="fas fa-search"></i> Uji Gambar
-                        </a>
-                    </li>
-                </ul>
-            </div>
-        </div>
-
-        <!-- Main Content -->
-        <div class="main-content">
-            <div class="container-fluid py-4">
-                <!-- Page Header -->
-                <div class="row mb-4">
-                    <div class="col">
-                        <div class="page-header">
-                            <h2 class="fw-bold text-primary">AI Image Detector</h2>
-                            <p class="text-muted">Upload dataset </p>
-                            <hr class="border-primary opacity-50">
+@section('content')
+    <div class="grid">
+        <section class="card c7">
+            <form id="upload-form" action="{{ route('upload.process') }}" method="POST" enctype="multipart/form-data">
+                @csrf
+                <div class="field">
+                    <label class="label" for="zip">File dataset</label>
+                    <div class="drop" id="drop">
+                        <input type="file" id="zip" name="zip" accept=".zip" required aria-describedby="zip-info zip-error">
+                        <div>
+                            <i class="fas fa-file-archive"></i>
+                            <strong id="zip-name">Pilih atau seret file ZIP ke sini</strong>
+                            <span id="zip-info">Maksimal {{ $limitMb }} MB</span>
                         </div>
                     </div>
+                    <p class="field-error" id="zip-error" role="alert" hidden></p>
                 </div>
 
-                @if (session('success'))
-                    <div class="alert alert-success alert-dismissible fade show" role="alert">
-                        <i class="fas fa-check-circle me-2"></i>
-                        {{ session('success') }}
-                        <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
-                    </div>
-                @endif
-
-                @if (session('error'))
-                    <div class="alert alert-danger alert-dismissible fade show" role="alert">
-                        <i class="fas fa-exclamation-circle me-2"></i>
-                        {{ session('error') }}
-                        <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
-                    </div>
-                @endif
-
-                <!-- Upload Cards -->
-                <div class="row">
-                    <!-- Train Model Card -->
-                    <div class="col-lg-12 mb-4">
-                        <div class="card shadow-sm card-hover h-100">
-                            <div class="card-header bg-light">
-                                <h5 class="mb-0"><i class="fas fa-robot me-2"></i>Train Model with Dataset</h5>
-                            </div>
-                            <div class="card-body">
-                                <div class="text-center mb-4">
-                                    <i class="fas fa-file-archive feature-icon"></i>
-                                    <h5>Upload Dataset ZIP</h5>
-                                    <p class="text-muted">Dataset harus berisi folder 'real' dan 'fake'</p>
+                <fieldset class="field">
+                    <legend class="label">Pembagian data latih dan uji</legend>
+                    <div class="choices">
+                        @foreach ([90, 80, 70] as $ratio)
+                            <label class="choice">
+                                <input type="radio" name="split" value="{{ $ratio }}" @checked(old('split', '80') == $ratio)>
+                                <div>
+                                    <b class="num">{{ $ratio }}/{{ 100 - $ratio }}</b>
+                                    <span class="small muted">{{ $ratio }}% latih, {{ 100 - $ratio }}% uji</span>
+                                    <div class="ratio"><span style="width: {{ $ratio }}%"></span><span style="width: {{ 100 - $ratio }}%"></span></div>
                                 </div>
-
-                                <form action="{{ route('upload.process') }}" method="POST"
-                                    enctype="multipart/form-data">
-                                    @csrf
-                                    <div class="mb-3">
-                                        <label for="zip" class="form-label">Dataset ZIP File:</label>
-                                        <input type="file" class="form-control" name="zip" accept=".zip"
-                                            required>
-                                        <div class="form-text">Format ZIP yang berisi folder real dan fake</div>
-                                    </div>
-
-                                    <div class="mb-3">
-                                        <label for="split" class="form-label">Train/Test Split Ratio:</label>
-                                        <select name="split" class="form-select">
-                                            <option value="90">90% Train / 10% Test</option>
-                                            <option value="80" selected>80% Train / 20% Test</option>
-                                            <option value="70">70% Train / 30% Test</option>
-                                        </select>
-                                    </div>
-
-                                    <button type="submit" class="btn btn-upload w-100">
-                                        <i class="fas fa-cloud-upload-alt me-2"></i>Upload & Train Model
-                                    </button>
-                                </form>
-                            </div>
-                        </div>
+                            </label>
+                        @endforeach
                     </div>
+                </fieldset>
+
+                <div class="note warn flush">
+                    <i class="fas fa-exclamation-triangle"></i>
+                    <span>Dataset dan hasil training lama dengan rasio yang sama akan diganti.</span>
                 </div>
 
-                <!-- Features Section -->
-                <div class="row mt-5">
-                    <div class="col-12">
-                        <div class="card shadow-sm">
-                            <div class="card-header bg-light">
-                                <h5 class="mb-0"><i class="fas fa-info-circle me-2"></i>How It Works</h5>
-                            </div>
-                            <div class="card-body">
-                                <div class="row">
-                                    <div class="col-md-4 mb-3">
-                                        <div class="text-center">
-                                            <i class="fas fa-database feature-icon"></i>
-                                            <h6>1. Upload Dataset</h6>
-                                            <p class="text-muted small">Upload ZIP file berisi gambar real dan fake
-                                                untuk training model</p>
-                                        </div>
-                                    </div>
-                                    <div class="col-md-4 mb-3">
-                                        <div class="text-center">
-                                            <i class="fas fa-cogs feature-icon"></i>
-                                            <h6>2. Model Training</h6>
-                                            <p class="text-muted small">Sistem akan melatih model CNN Xception dengan
-                                                dataset yang diupload</p>
-                                        </div>
-                                    </div>
-                                    <div class="col-md-4 mb-3">
-                                        <div class="text-center">
-                                            <i class="fas fa-chart-line feature-icon"></i>
-                                            <h6>3. View Results</h6>
-                                            <p class="text-muted small">Lihat hasil training dan lakukan prediksi pada
-                                                gambar baru</p>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
+                <button type="submit" class="btn block" id="submit" style="margin-top: 18px">Unggah dan mulai training</button>
+            </form>
+        </section>
+
+        <div class="c5" style="display: grid; gap: var(--gap); align-content: start">
+            <section class="card">
+                <h2 style="margin-bottom: 14px">Isi file ZIP</h2>
+                <div class="tree">
+                    dataset.zip<br>
+                    ├─ <span class="r">real/</span> foto asli<br>
+                    └─ <span class="f">fake/</span> gambar buatan AI
                 </div>
-            </div>
+                <p class="small muted" style="margin-top: 12px">Format JPG, PNG, WebP, atau BMP. Kedua folder boleh berada di dalam folder lain.</p>
+            </section>
+
+            <section class="card">
+                <h2 style="margin-bottom: 18px">Yang terjadi setelah diunggah</h2>
+                <ol class="steps">
+                    <li><span class="n">1</span><div><h3>Data dibagi</h3><p>Gambar diacak lalu dipisah menjadi data latih dan uji.</p></div></li>
+                    <li><span class="n">2</span><div><h3>Disesuaikan untuk Xception</h3><p>Ukuran diubah ke 299 × 299, nilai piksel ke rentang -1 sampai 1.</p></div></li>
+                    <li><span class="n">3</span><div><h3>Classifier dilatih</h3><p>Xception dibekukan, maksimal {{ $headEpochs }} epoch.</p></div></li>
+                    @if ($fineEpochs > 0 && $fineLayers > 0)
+                        <li><span class="n">4</span><div><h3>Fine-tuning</h3><p>{{ $fineLayers }} layer terakhir Xception ikut dilatih, maksimal {{ $fineEpochs }} epoch.</p></div></li>
+                    @endif
+                    <li><span class="n"><i class="fas fa-check"></i></span><div><h3>Diuji</h3><p>Skor dari data uji tampil di halaman Hasil Training.</p></div></li>
+                </ol>
+            </section>
         </div>
     </div>
+@endsection
 
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+@push('scripts')
     <script>
-        const tooltipTriggerList = [].slice.call(document.querySelectorAll('[data-bs-toggle="tooltip"]'));
-        tooltipTriggerList.map(function(tooltipTriggerEl) {
-            return new bootstrap.Tooltip(tooltipTriggerEl);
-        });
+        const input = document.getElementById('zip');
+        const drop = document.getElementById('drop');
+        const error = document.getElementById('zip-error');
+        const nameEl = document.getElementById('zip-name');
+        const infoEl = document.getElementById('zip-info');
+        const submit = document.getElementById('submit');
+        const limitMb = {{ $limitMb }};
+        const emptyName = nameEl.textContent, emptyInfo = infoEl.textContent;
 
-        document.querySelector('input[name="zip"]').addEventListener('change', function(e) {
-            const file = e.target.files[0];
-            if (file && !file.name.endsWith('.zip')) {
-                alert('Please select a ZIP file');
-                e.target.value = '';
+        input.addEventListener('change', () => {
+            const file = input.files[0];
+            const size = file ? (file.size / 1048576).toFixed(1) : 0;
+            let message = '';
+            if (file && !file.name.toLowerCase().endsWith('.zip')) {
+                message = 'File harus berformat ZIP.';
+            } else if (file && file.size > limitMb * 1048576) {
+                message = `Ukuran file ${size} MB, melebihi batas ${limitMb} MB. Perbesar upload_max_filesize dan post_max_size di php.ini.`;
             }
+            if (message) input.value = '';
+            const ok = file && !message;
+            error.textContent = message;
+            error.hidden = !message;
+            nameEl.textContent = ok ? file.name : emptyName;
+            infoEl.textContent = ok ? `${size} MB, klik untuk mengganti` : emptyInfo;
         });
+        ['dragenter', 'dragover'].forEach(e => drop.addEventListener(e, () => drop.classList.add('over')));
+        ['dragleave', 'drop'].forEach(e => drop.addEventListener(e, () => drop.classList.remove('over')));
 
-        document.querySelector('input[name="image"]').addEventListener('change', function(e) {
-            const file = e.target.files[0];
-            if (file) {
-                const validTypes = ['image/jpeg', 'image/png', 'image/jpg'];
-                if (!validTypes.includes(file.type)) {
-                    alert('Please select a valid image file (JPEG, PNG, JPG)');
-                    e.target.value = '';
-                }
-
-                if (file.size > 2 * 1024 * 1024) {
-                    alert('File size must be less than 2MB');
-                    e.target.value = '';
-                }
-            }
+        document.getElementById('upload-form').addEventListener('submit', () => {
+            submit.disabled = true;
+            submit.textContent = 'Mengunggah, jangan tutup halaman ini...';
         });
+        // Aktifkan lagi tombol saat pengguna menekan tombol kembali di browser
+        window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
     </script>
-</body>
-
-</html>
+@endpush
